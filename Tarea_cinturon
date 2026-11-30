@@ -1,0 +1,179 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+
+// =================================================================
+// 1. PINES Y CONFIGURACIÓN DE HARDWARE (ESP32-S3)
+// =================================================================
+#define PIN_PESO_ASIENTO1    1  // Botón: Presencia Conductor
+#define PIN_CINTO_ASIENTO1   2  // Botón/Switch: Cinturón Conductor (LOW = Abrochado/ON)
+
+#define PIN_PESO_ASIENTO2    4  // Botón: Presencia Pasajero
+#define PIN_MOV_CINTO2       5  // Botón/MPU: Movimiento Cinturón Pasajero
+#define PIN_CINTO_ASIENTO2   6  // Botón/Switch: Cinturón Pasajero
+
+#define LED_ALARMA1          7  // LED Alarma Conductor
+#define LED_ALARMA2         15  // LED Alarma Pasajero
+
+// Configuración LCD I2C (Dirección 0x27 o 0x3C, 16 columnas x 2 filas)
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// =================================================================
+// 2. HANDLES Y VARIABLES DE TIMERS FREERTOS
+// =================================================================
+TimerHandle_t xTimerAsiento1 = NULL;
+TimerHandle_t xTimerAsiento2 = NULL;
+
+// Contadores globales de cambios de estado para controlar los 5 parpadeos
+volatile int contadorParpadeos1 = 0; // 10 cambios de estado = 5 parpadeos completos
+volatile int contadorParpadeos2 = 0;
+
+// Estados de las alarmas
+bool modoFijo1 = false;
+bool modoFijo2 = false;
+
+// =================================================================
+// 3. CALLBACKS DE LOS SOFTWARE TIMERS
+// =================================================================
+
+ Callback del Timer del Asiento 1
+void vCallbackTimer1(TimerHandle_t xTimer) {
+  if (!modoFijo1) {
+    contadorParpadeos1++;
+    digitalWrite(LED_ALARMA1, !digitalRead(LED_ALARMA1)); // Invierte el LED
+
+    // Al llegar a 10 alternancias (5 parpadeos completos)
+    if (contadorParpadeos1 >= 10) {
+      modoFijo1 = true;
+      digitalWrite(LED_ALARMA1, HIGH); // Se queda ENCENDIDO FIJO
+      xTimerStop(xTimer, 0);           // Detiene el temporizador
+    }
+  }
+}
+
+// Callback del Timer del Asiento 2
+void vCallbackTimer2(TimerHandle_t xTimer) {
+  if (!modoFijo2) {
+    contadorParpadeos2++;
+    digitalWrite(LED_ALARMA2, !digitalRead(LED_ALARMA2));
+
+    if (contadorParpadeos2 >= 10) {
+      modoFijo2 = true;
+      digitalWrite(LED_ALARMA2, HIGH);
+      xTimerStop(xTimer, 0);
+    }
+  }
+}
+
+// =================================================================
+// 4. SETUP
+// =================================================================
+void setup() {
+  Serial.begin(115200);
+
+  // Configuración de Entradas (Con Pull-Up interno)
+  pinMode(PIN_PESO_ASIENTO1, INPUT_PULLUP);
+  pinMode(PIN_CINTO_ASIENTO1, INPUT_PULLUP);
+  pinMode(PIN_PESO_ASIENTO2, INPUT_PULLUP);
+  pinMode(PIN_MOV_CINTO2, INPUT_PULLUP);
+  pinMode(PIN_CINTO_ASIENTO2, INPUT_PULLUP);
+
+  // Configuración de Salidas
+  pinMode(LED_ALARMA1, OUTPUT);
+  pinMode(LED_ALARMA2, OUTPUT);
+  digitalWrite(LED_ALARMA1, LOW);
+  digitalWrite(LED_ALARMA2, LOW);
+
+  // Inicializar Pantalla LCD
+  Wire.begin(8, 9); // SDA = GPIO 8, SCL = GPIO 9
+  lcd.init();
+  lcd.backlight();
+  lcd.setCursor(0, 0);
+  lcd.print("Sistema Cinturon");
+  lcd.setCursor(0, 1);
+  lcd.print(" RTOS Timers ");
+  delay(1500);
+  lcd.clear();
+
+  // ---------------------------------------------------------------
+  // CREACIÓN DE LOS SOFTWARE TIMERS (Periódicos a 300 ms)
+  // ---------------------------------------------------------------
+  xTimerAsiento1 = xTimerCreate("TimerA1",
+                                pdMS_TO_TICKS(300), // Periodo de parpadeo (300 ms)
+                                pdTRUE,             // pdTRUE = Auto-reload (Periódico)
+                                (void*)1,           // ID opcional
+                                vCallbackTimer1);   // Función Callback
+
+  xTimerAsiento2 = xTimerCreate("TimerA2",
+                                pdMS_TO_TICKS(300),
+                                pdTRUE,
+                                (void*)2,
+                                vCallbackTimer2);
+}
+
+// =================================================================
+// 5. BUCLE PRINCIPAL / EVALUACIÓN DE ESTADOS
+// =================================================================
+void loop() {
+  // Lectura de entradas (LOW cuando el botón se presiona)
+  bool peso1     = (digitalRead(PIN_PESO_ASIENTO1) == LOW);
+  bool cinto1_ON = (digitalRead(PIN_CINTO_ASIENTO1) == LOW); // LOW = Cinturón abrochado
+
+  bool peso2      = (digitalRead(PIN_PESO_ASIENTO2) == LOW);
+  bool movCinto2  = (digitalRead(PIN_MOV_CINTO2) == LOW);
+  bool cinto2_ON  = (digitalRead(PIN_CINTO_ASIENTO2) == LOW);
+
+  // ---------------------------------------------------------------
+  // LÓGICA ASIENTO 1 (Conductor)
+  // ---------------------------------------------------------------
+  if (peso1 && !cinto1_ON) {
+    // Si hay peso y NO tiene cinturón abrochado
+    if (xTimerIsTimerActive(xTimerAsiento1) == pdFALSE && !modoFijo1) {
+      contadorParpadeos1 = 0;
+      xTimerStart(xTimerAsiento1, 0); // Inicia la secuencia de 5 parpadeos
+    }
+  } else {
+    // Si se abrocha el cinturón o se quita el peso: apagar alarma
+    xTimerStop(xTimerAsiento1, 0);
+    modoFijo1 = false;
+    contadorParpadeos1 = 0;
+    digitalWrite(LED_ALARMA1, LOW);
+  }
+
+  // ---------------------------------------------------------------
+  // LÓGICA ASIENTO 2 (Pasajero: Requiere Peso Y Movimiento de Cinturón)
+  // ---------------------------------------------------------------
+  if (peso2 && movCinto2 && !cinto2_ON) {
+    // Solo si hay peso Y se detectó movimiento en el cinturón
+    if (xTimerIsTimerActive(xTimerAsiento2) == pdFALSE && !modoFijo2) {
+      contadorParpadeos2 = 0;
+      xTimerStart(xTimerAsiento2, 0);
+    }
+  } else if (cinto2_ON || !peso2) {
+    // Se apaga al abrocharse o al quitar el peso
+    xTimerStop(xTimerAsiento2, 0);
+    modoFijo2 = false;
+    contadorParpadeos2 = 0;
+    digitalWrite(LED_ALARMA2, LOW);
+  }
+
+  // ---------------------------------------------------------------
+  // ACTUALIZACIÓN DE PANTALLA LCD
+  // ---------------------------------------------------------------
+  lcd.setCursor(0, 0);
+  lcd.print("A1: ");
+  if (cinto1_ON)        lcd.print("OK (ON)   ");
+  else if (modoFijo1)   lcd.print("ALARM FIJA");
+  else if (peso1)       lcd.print("PARPADEA  ");
+  else                  lcd.print("VACIO     ");
+
+  lcd.setCursor(0, 1);
+  lcd.print("A2: ");
+  if (cinto2_ON)        lcd.print("OK (ON)   ");
+  else if (modoFijo2)   lcd.print("ALARM FIJA");
+  else if (peso2 && !movCinto2) lcd.print("PESO SIN MOV");
+  else if (peso2)       lcd.print("PARPADEA  ");
+  else                  lcd.print("VACIO     ");
+
+  vTaskDelay(pdMS_TO_TICKS(100)); // Retardo para ceder tiempo al kernel
+}
